@@ -290,7 +290,11 @@ fn parse_message_row(idx: usize, row: &Value) -> ChatMessageView {
     ChatMessageView {
         id,
         role,
-        content: bounded.to_owned(),
+        content: if role == MessageRole::User {
+            shown_prompt(bounded)
+        } else {
+            bounded.to_owned()
+        },
         blocks,
         status: MessageStatus::Complete,
         admission_id: None,
@@ -312,11 +316,38 @@ fn parse_pending_row(row: &Value) -> Option<ChatMessageView> {
     Some(ChatMessageView {
         id: format!("user-{id}"),
         role: MessageRole::User,
-        content: bound_utf8(row["text"].as_str()?, MAX_INPUT_BYTES).to_owned(),
+        content: shown_prompt(bound_utf8(row["text"].as_str()?, MAX_INPUT_BYTES)),
         blocks: Vec::new(),
         status: waiting.map_or(MessageStatus::Complete, |_| MessageStatus::Queued),
         admission_id: waiting.map(str::to_owned),
     })
+}
+
+/// A person's own words. The gateway ends a prompt that has images with the path of each one, which
+/// says nothing to a person, so their number stands in for them.
+fn shown_prompt(text: &str) -> String {
+    let Some((words, last)) = text.rsplit_once("\n\n") else {
+        return text.to_owned();
+    };
+    let what = match last.lines().count() {
+        1 => "1 image".to_owned(),
+        count => format!("{count} images"),
+    };
+    if last.is_empty() || !last.lines().all(is_image_path) {
+        return text.to_owned();
+    }
+    format!("{words}\n\nAttached: {what}")
+}
+
+/// Whether the gateway wrote `line`. A person can write a similar one about a file of their own, so
+/// the file must have the name that the gateway makes up.
+fn is_image_path(line: &str) -> bool {
+    line.strip_prefix("[Image attached at: ")
+        .and_then(|rest| rest.strip_suffix(']'))
+        .and_then(|path| path.rsplit(['/', '\\']).next())
+        .and_then(|name| name.strip_prefix("upload_"))
+        .and_then(|name| name.split_once('.'))
+        .is_some_and(|(id, _)| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
 fn parse_role(raw: &str) -> MessageRole {
