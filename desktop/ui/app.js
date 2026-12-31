@@ -37,12 +37,12 @@ const PRESS_GAP = 500;
 const SAVE_PAUSE = 300;
 // How often, in milliseconds, a save that keeps failing is tried again.
 const SAVE_RETRY = 5000;
-// Offered until a chat exists and the gateway can say which levels its model supports.
 // What the gateway takes with one message.
 const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"];
 const MAX_IMAGES = 16;
 const MAX_IMAGE_BYTES = 25 * 1024 * 1024;
 const MAX_IMAGES_BYTES = 64 * 1024 * 1024;
+// Offered until a chat exists and the gateway can say which levels its model supports.
 const NEW_CHAT_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 const ROLE_LABELS = { user: "You", assistant: "Assistant", system: "Notice", error: "Error" };
 
@@ -66,7 +66,10 @@ const ROLE_LABELS = { user: "You", assistant: "Assistant", system: "Notice", err
  * }} ToolCall
  */
 
-/** @typedef {{ name: string; size: number; url: string }} AttachedImage */
+/**
+ * One that was sent keeps only its name.
+ * @typedef {{ name: string; size?: number; url?: string }} AttachedImage
+ */
 
 /**
  * @typedef {{
@@ -274,6 +277,7 @@ let closing = false;
 const nameSaves = new Map();
 let retryTimer = null;
 let retryPause = SAVE_PAUSE;
+let lastImages = Promise.resolve();
 
 function hasTauriIpc() {
   return (
@@ -2366,14 +2370,13 @@ const UNCONFIRMED = "The gateway did not confirm that it arrived.";
 // opens, it would go to the one still on screen, and text that came back would go to a new one.
 function sendingIsOff() {
   const { pendingSend, readingImages, restoredText } = appState;
-  return readingImages || Boolean(restoredText) || pendingSend?.targetSessionId === null || savingChatSetting() || openingChat();
+  const startsChat = pendingSend?.targetSessionId === null;
+  return readingImages || Boolean(restoredText) || startsChat || savingChatSetting() || openingChat();
 }
 
 // The gateway checks the bytes. These checks only spare the person a send that it would refuse.
-async function attachImages(files) {
+async function addImages(files) {
   const errorEl = document.getElementById("chat-error");
-  errorEl.hidden = true;
-  if (files.length === 0 || appState.readingImages) return;
   const taken = [];
   let refused = "";
   let bytes = appState.images.reduce((sum, { size }) => sum + size, 0);
@@ -2401,6 +2404,11 @@ async function attachImages(files) {
   if (images.length > 0) announce(`Attached ${images.map(({ name }) => name).join(", ")}.`);
   errorEl.textContent = refused;
   errorEl.hidden = !refused;
+}
+
+// Images added whilst others are still being read come after those.
+function attachImages(files) {
+  if (files.length > 0) lastImages = lastImages.then(() => addImages(files));
 }
 
 function readImage(file) {
@@ -2469,7 +2477,7 @@ function wireImageDrop() {
     if (!holdsFiles(event)) return;
     event.preventDefault();
     form.classList.remove("drop-target");
-    if (takesImages()) void attachImages([...event.dataTransfer.files]);
+    if (takesImages()) attachImages([...event.dataTransfer.files]);
   });
 }
 
@@ -2682,6 +2690,8 @@ async function deliverMessage(optimisticMsg, targetSessionId, typed = false) {
       throw new Error(UNCONFIRMED);
     }
     optimisticMsg.id = `user-${ack.submission_id}`;
+    // The page would otherwise hold every image of the chat in memory.
+    if (optimisticMsg.images) optimisticMsg.images = optimisticMsg.images.map(({ name }) => ({ name }));
     const buffered = sendContext.bufferedBySession.get(ack.session_id) || [];
     const finishedBeforeAck =
       ack.status === "terminal" ||
@@ -3521,7 +3531,7 @@ function wireEvents() {
     const files = [...imageFiles.files];
     // The same file can then be chosen again.
     imageFiles.value = "";
-    void attachImages(files);
+    attachImages(files);
   });
   const chatInput = document.getElementById("chat-input");
   if (chatInput) {
@@ -3530,7 +3540,7 @@ function wireEvents() {
       // Office programs put a picture of copied text beside the text, which is what the person wants.
       if (files.length === 0 || event.clipboardData.getData("text/plain")) return;
       event.preventDefault();
-      void attachImages(files);
+      attachImages(files);
     });
     chatInput.addEventListener("input", () => {
       // Text that came back is for the last chat, also once it is corrected. What follows it is new.

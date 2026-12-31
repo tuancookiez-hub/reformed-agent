@@ -16,6 +16,7 @@ async function open(t, commands) {
     return made;
   };
   const read = async () => {
+    await settle();
     // jsdom reads a file with timers of its own.
     while (get("chat-send-btn").disabled) await pause(1);
     await settle();
@@ -84,6 +85,7 @@ test("images dropped on the chat are attached, and no dropped file opens in the 
     const event = new window.Event(kind, { bubbles: true, cancelable: true });
     Object.assign(event, { dataTransfer: { types, files, dropEffect: "" }, relatedTarget });
     document.body.dispatchEvent(event);
+    await settle();
     while (get("chat-send-btn").disabled) await pause(1);
     return [event.defaultPrevented, event.dataTransfer.dropEffect];
   };
@@ -145,7 +147,7 @@ test("an image that the gateway would refuse is not attached", async (t) => {
   assert.equal(names().length, 16);
 });
 
-test("Send waits for an image that is being read, and one that cannot be is reported", async (t) => {
+test("Send waits for images that are being read, and one that cannot be is reported", async (t) => {
   const { calls, file, get, names, problem, window } = await open(t);
   const readers = [];
   window.FileReader = class extends window.EventTarget {
@@ -156,8 +158,11 @@ test("Send waits for an image that is being read, and one that cannot be is repo
   const input = get("chat-image-files");
   Object.defineProperty(input, "files", { value: [file("a.png")], configurable: true });
   input.dispatchEvent(new window.Event("change"));
-  // A second choice during the read is ignored.
+  await settle();
+  // A second choice during the read waits for the first.
+  Object.defineProperty(input, "files", { value: [file("b.png")], configurable: true });
   input.dispatchEvent(new window.Event("change"));
+  await settle();
   assert.equal(readers.length, 1);
   assert.equal(get("chat-send-btn").disabled, true);
   get("chat-input").value = "look";
@@ -167,6 +172,12 @@ test("Send waits for an image that is being read, and one that cannot be is repo
   await settle();
   assert.equal(problem(), "An image could not be read. Attach it again.");
   assert.deepEqual(names(), []);
+  assert.equal(readers.length, 2);
+  assert.equal(get("chat-send-btn").disabled, true);
+  readers[1].result = "data:image/png;base64,Yg==";
+  readers[1].dispatchEvent(new window.Event("load"));
+  await settle();
+  assert.deepEqual(names(), ["b.png"]);
   assert.equal(get("chat-send-btn").disabled, false);
 });
 
