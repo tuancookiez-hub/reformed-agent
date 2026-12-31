@@ -732,6 +732,94 @@ jobs:
           foreach ($leftover in @($startMenuLnk, $desktopLnk, $startMenuDir)) {
             if (Test-Path -LiteralPath $leftover) { throw "Uninstall left shortcut artifact behind: $leftover" }
           }
+          # Verify custom-folder upgrade preserves the chosen directory and locks ACLs on a user-writable parent.
+          $prevMsi = Join-Path $env:RUNNER_TEMP 'reformed-desktop-prev.msi'
+          $customParent = Join-Path $env:RUNNER_TEMP 'custom-install-root'
+          $customDir = Join-Path $customParent 'Reformed Agent Desktop'
+          try {
+            & $wixExe build packaging\desktop\windows\reformed-desktop.wxs `
+              -ext WixToolset.UI.wixext `
+              -arch x64 `
+              -d "Version=0.25.12" `
+              -d "StageDir=stage-win" `
+              -o $prevMsi
+            if ($LASTEXITCODE -ne 0) { throw "wix build for previous MSI failed ($LASTEXITCODE)" }
+            New-Item -ItemType Directory -Force -Path $customParent | Out-Null
+            icacls.exe $customParent /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls grant failed ($LASTEXITCODE)" }
+            $prevLog = Join-Path $env:RUNNER_TEMP 'msi-prev-install.log'
+            $pPrev = Start-Process msiexec.exe -ArgumentList @('/i', "`"$prevMsi`"", "INSTALLFOLDER=`"$customDir`"", '/qn', '/norestart', '/l*v', "`"$prevLog`"") -Wait -PassThru
+            if ($pPrev.ExitCode -ne 0) { throw "previous MSI install into custom folder failed ($($pPrev.ExitCode))" }
+            foreach ($f in @('reformed-desktop.exe', 'reformed.exe')) {
+              if (-not (Test-Path (Join-Path $customDir $f))) { throw "Missing previous file in custom folder: $f" }
+              if (Test-Path (Join-Path $installDir $f)) { throw "Unexpected previous file in default folder: $f" }
+            }
+            $upgLog = Join-Path $env:RUNNER_TEMP 'msi-custom-upgrade.log'
+            $pUpg = Start-Process msiexec.exe -ArgumentList @('/i', "`"$msiPath`"", '/qn', '/norestart', '/l*v', "`"$upgLog`"") -Wait -PassThru
+            if ($pUpg.ExitCode -ne 0) { throw "custom-folder upgrade failed ($($pUpg.ExitCode))" }
+            foreach ($f in @('reformed-desktop.exe', 'reformed.exe', 'LICENSE', 'NOTICE', 'UPSTREAM_ATTRIBUTION.md')) {
+              if (-not (Test-Path (Join-Path $customDir $f))) { throw "Missing upgraded file in custom folder: $f" }
+            }
+            foreach ($f in @('reformed-desktop.exe', 'reformed.exe')) {
+              if (Test-Path (Join-Path $installDir $f)) { throw "Upgrade created duplicate file in default folder: $f" }
+            }
+            $customExe = Join-Path $customDir 'reformed-desktop.exe'
+            foreach ($lnk in @($startMenuLnk, $desktopLnk)) {
+              if (-not (Test-Path -LiteralPath $lnk)) { throw "Missing upgraded shortcut: $lnk" }
+              $sc = $wsh.CreateShortcut($lnk)
+              $target = $installer.ShortcutTarget($lnk)
+              if (!$target -or $target.StringData(2) -ne 'MainFeature') { throw "Unexpected upgraded shortcut feature: $lnk" }
+              $exe = $installer.ComponentPath($target.StringData(1), $target.StringData(3))
+              if ($exe -ne $customExe) { throw "Unexpected upgraded shortcut target for ${lnk}: $exe" }
+              if ("$($sc.WorkingDirectory)".TrimEnd('\') -ne $customDir.TrimEnd('\')) {
+                throw "Unexpected upgraded shortcut working directory for ${lnk}: $($sc.WorkingDirectory)"
+              }
+            }
+            $deskVer = & $customExe --version | Out-String
+            if ($LASTEXITCODE -ne 0 -or $deskVer -notmatch [regex]::Escape($ver)) { throw "Unexpected upgraded desktop version: $deskVer" }
+            $engVer = & (Join-Path $customDir 'reformed.exe') --version
+            if ($LASTEXITCODE -ne 0 -or $engVer -notmatch [regex]::Escape($ver)) { throw "Unexpected upgraded engine version: $engVer" }
+            $forbidden = [System.Security.AccessControl.FileSystemRights]::WriteData -bor
+              [System.Security.AccessControl.FileSystemRights]::AppendData -bor
+              [System.Security.AccessControl.FileSystemRights]::WriteExtendedAttributes -bor
+              [System.Security.AccessControl.FileSystemRights]::WriteAttributes -bor
+              [System.Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor
+              [System.Security.AccessControl.FileSystemRights]::Delete -bor
+              [System.Security.AccessControl.FileSystemRights]::ChangePermissions -bor
+              [System.Security.AccessControl.FileSystemRights]::TakeOwnership
+            $usersSid = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
+            $adminSid = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+            $systemSid = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+            foreach ($targetPath in @($customDir, $customExe, (Join-Path $customDir 'reformed.exe'))) {
+              $acl = Get-Acl -LiteralPath $targetPath
+              if (-not $acl.AreAccessRulesProtected) { throw "ACL inheritance not broken on $targetPath" }
+              $ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier])
+              if ($ownerSid -ne $adminSid) { throw "Unexpected owner SID $ownerSid on $targetPath" }
+              $usersRx = $false
+              foreach ($rule in $acl.Access) {
+                if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { continue }
+                $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier])
+                if ($sid -ne $systemSid -and $sid -ne $adminSid -and (($rule.FileSystemRights -band $forbidden) -ne 0)) {
+                  throw "Permissive ACE '$($rule.FileSystemRights)' for $sid on $targetPath"
+                }
+                if ($sid -eq $usersSid -and (($rule.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::ReadAndExecute) -eq [System.Security.AccessControl.FileSystemRights]::ReadAndExecute)) {
+                  $usersRx = $true
+                }
+              }
+              if (-not $usersRx) { throw "Missing BUILTIN\Users ReadAndExecute ACE on $targetPath" }
+            }
+            $uCustom = Start-Process msiexec.exe -ArgumentList @('/x', "`"$msiPath`"", '/qn', '/norestart') -Wait -PassThru
+            if ($uCustom.ExitCode -ne 0) { throw "custom-folder uninstall failed ($($uCustom.ExitCode))" }
+            foreach ($f in @('reformed-desktop.exe', 'reformed.exe', 'LICENSE', 'NOTICE', 'UPSTREAM_ATTRIBUTION.md')) {
+              if (Test-Path (Join-Path $customDir $f)) { throw "Custom-folder uninstall left $f behind" }
+            }
+            foreach ($leftover in @($startMenuLnk, $desktopLnk, $startMenuDir)) {
+              if (Test-Path -LiteralPath $leftover) { throw "Custom-folder uninstall left shortcut artifact behind: $leftover" }
+            }
+          } finally {
+            Remove-Item -LiteralPath $prevMsi -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $customParent -Recurse -Force -ErrorAction SilentlyContinue
+          }
       # Opens the package only and installs nothing. Its own step, as it keeps a handle to the MSI open.
       - name: Check the MSI's WebView2 condition
         if: matrix.platform == 'windows'
@@ -774,6 +862,7 @@ jobs:
             "SELECT * FROM ControlEvent WHERE Dialog_ = 'InstallDirDlg' AND Event = 'SetTargetPath'"
             "SELECT * FROM EventMapping WHERE Dialog_ = 'ProgressDlg' AND Event = 'SetProgress'"
             "SELECT * FROM ActionText WHERE Action = 'InstallFiles'"
+            "SELECT * FROM MsiLockPermissionsEx"
           )) {
             $view = Invoke-Com $database 'OpenView' 'InvokeMethod' @($query)
             [void](Invoke-Com $view 'Execute' 'InvokeMethod')
