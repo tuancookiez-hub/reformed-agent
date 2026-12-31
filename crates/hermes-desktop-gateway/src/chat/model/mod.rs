@@ -191,6 +191,11 @@ impl Chat {
                 .map(|(name, _)| name.clone())
         };
         let mut config = Cow::Borrowed(&self.config);
+        // A fallback model with no provider part takes the default model's.
+        let default_model = self.model();
+        if config.model != default_model {
+            config.to_mut().model = default_model;
+        }
         // The entries whose key is set here, the turn provider's first. A route that reads one
         // (`kimi-coding-cn` reads `kimi`'s) leaves it: its variables, in another order, may give
         // another region's key, and then the route is dropped.
