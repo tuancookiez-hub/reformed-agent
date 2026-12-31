@@ -8,6 +8,8 @@ use jiff::{SignedDuration, Timestamp};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::params;
 
+#[path = "tests/pre_upgrade.rs"]
+mod pre_upgrade;
 #[path = "prune_batch_tests.rs"]
 mod prune_batch_tests;
 

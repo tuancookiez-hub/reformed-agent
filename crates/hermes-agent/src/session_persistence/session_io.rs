@@ -1,6 +1,53 @@
 // SPDX-License-Identifier: MIT
 // See LICENSE and NOTICE for copyright notices and Reformed Agent attribution.
 
+// Older desktop sessions saved the assembled prompt without its settings.
+// Rebuild if the prompt contains more than one possible personality.
+fn legacy_personality_matches(prompt: &str, selected: Option<&str>) -> bool {
+    let selected = selected.unwrap_or_default().trim();
+    let sections = std::iter::successors(Some(prompt), |part| {
+        part.split_once("\n\n")
+            .map(|(_, rest)| rest.trim_start_matches('\n'))
+    });
+    let mut matches = sections.filter_map(|section| {
+        if let Some(profile) = section.strip_prefix("## Active Personality (") {
+            return Some(
+                profile
+                    .split_once(")\n")
+                    .is_some_and(|(name, _)| name == selected),
+            );
+        }
+        let inline = section.strip_prefix("Personality: ")?;
+        Some(
+            inline
+                .strip_prefix(selected)
+                .is_some_and(legacy_personality_end),
+        )
+    });
+    let default = selected.is_empty() || selected.eq_ignore_ascii_case("default");
+    match matches.next() {
+        None => default,
+        Some(matched) => !default && matched && matches.next().is_none(),
+    }
+}
+
+// Inline instructions can contain blank lines. Only a following section from
+// the legacy builder can end them early. Unknown sections force a fresh prompt.
+fn legacy_personality_end(rest: &str) -> bool {
+    rest.is_empty()
+        || [
+            "\n\nConversation started: ",
+            "\n\nMEMORY (your personal notes) [",
+            "\n\nUSER PROFILE (who the user is) [",
+            "\n\n## Skills (mandatory)\n",
+            "\n\n## Workspace Context\n",
+            "\n\n## Personal Context\n",
+            "\n\n## Repository Map (always-on code index)\n",
+        ]
+        .iter()
+        .any(|prefix| rest.starts_with(prefix))
+}
+
 impl SessionPersistence {
     /// Persist a session's messages to SQLite.
     pub fn persist_session(
@@ -151,6 +198,7 @@ impl SessionPersistence {
             // A desktop question can change sessions.model before the next
             // prompt loads. Record which settings actually built this prompt.
             let mut patch = serde_json::json!({
+                "_legacy_prompt_model": null,
                 "_prompt_model": system_prompt.as_ref().map(|_| settings.model),
                 "_prompt_personality": settings.personality,
             });
@@ -248,7 +296,7 @@ impl SessionPersistence {
                         AND sessions.platform = 'desktop'
                         AND sessions.system_prompt IS NOT NULL
                         AND ?7 IS NULL
-                    THEN json_object('_prompt_model', sessions.model)
+                    THEN json_object('_legacy_prompt_model', sessions.model)
                     ELSE sessions.model_config
                 END,
                 model = COALESCE(?2, sessions.model),
@@ -300,6 +348,7 @@ impl SessionPersistence {
             "UPDATE sessions SET parent_session_id = ?1, model_config =
                 CASE WHEN platform = 'desktop' AND json_valid(model_config) THEN
                     NULLIF(json_patch('{}', json_object(
+                        '_legacy_prompt_model', json_extract(model_config, '$._legacy_prompt_model'),
                         '_prompt_model', json_extract(model_config, '$._prompt_model'),
                         '_prompt_personality', json_extract(model_config, '$._prompt_personality')
                     )), '{}')
@@ -1055,6 +1104,7 @@ impl SessionPersistence {
         self.query_system_prompt(
             "SELECT system_prompt FROM sessions WHERE id = ?1",
             [session_id],
+            |row| row.get(0),
         )
     }
 
@@ -1065,17 +1115,18 @@ impl SessionPersistence {
         settings: PromptSettings<'_>,
     ) -> Result<Option<String>, AgentError> {
         self.query_system_prompt(
-            "SELECT system_prompt FROM sessions WHERE id = ?1
-             AND CASE WHEN json_valid(model_config) THEN
+            "SELECT system_prompt,
+                 CASE WHEN model_config IS NULL THEN model
+                      WHEN json_valid(model_config)
+                      THEN json_extract(model_config, '$._legacy_prompt_model')
+                 END AS legacy_model
+             FROM sessions WHERE id = ?1
+             AND CASE WHEN legacy_model IS NOT NULL THEN
+                 platform = 'desktop' AND ?2 IS NULL AND legacy_model = ?3
+             WHEN json_valid(model_config) THEN
                  json_extract(model_config, '$._conversation') IS ?2
                  AND json_extract(model_config, '$._prompt_model') = ?3
                  AND json_extract(model_config, '$._prompt_personality') IS ?4
-             ELSE
-                 model_config IS NULL
-                 AND platform = 'desktop'
-                 AND ?2 IS NULL
-                 AND model = ?3
-                 AND ?4 IS NULL
              END",
             rusqlite::params![
                 session_id,
@@ -1083,6 +1134,13 @@ impl SessionPersistence {
                 settings.model,
                 settings.personality
             ],
+            |row| {
+                let prompt: Option<String> = row.get(0)?;
+                let legacy = !matches!(row.get_ref(1)?, rusqlite::types::ValueRef::Null);
+                Ok(prompt.filter(|text| {
+                    !legacy || legacy_personality_matches(text, settings.personality)
+                }))
+            },
         )
     }
 
@@ -1090,11 +1148,12 @@ impl SessionPersistence {
         &self,
         sql: &str,
         params: impl rusqlite::Params,
+        read: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<Option<String>>,
     ) -> Result<Option<String>, AgentError> {
         self.ensure_db()?;
         let conn = Self::connect(&self.db_path)
             .map_err(|e| AgentError::Io(format!("Failed to open sessions db: {e}")))?;
-        match conn.query_row(sql, params, |r| r.get::<_, Option<String>>(0)) {
+        match conn.query_row(sql, params, read) {
             Ok(s) => Ok(s.filter(|t| !t.trim().is_empty())),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(AgentError::Io(format!("Failed to read system_prompt: {e}"))),
