@@ -54,6 +54,9 @@ pub(super) struct SaveProviderKeyArgs {
     /// Empty for a provider that needs no key.
     api_key: String,
     model: Option<String>,
+    /// Also save `model` as the profile's default.
+    #[serde(default)]
+    make_default: bool,
 }
 
 /// The `model.options` reply, with the chat's own settings when there is a chat.
@@ -105,6 +108,8 @@ struct KeyCheck {
 #[derive(Serialize)]
 pub(super) struct ProviderKeyOutcome {
     valid: bool,
+    /// Why the default model that the page asked for was not saved.
+    default_error: Option<String>,
     onboarding: OnboardingStatus,
 }
 
@@ -186,7 +191,8 @@ async fn chat_name<R: Runtime>(app: AppHandle<R>, args: ChatNameArgs) -> Result<
         .ok_or_else(|| "The gateway did not give the chat's name.".to_owned())
 }
 
-/// Checks a key with its provider and saves it in the profile once the provider accepts it.
+/// Checks a key with its provider and saves it in the profile once the provider accepts it, then
+/// the default model if the page asked for one.
 async fn save_provider_key<R: Runtime>(
     app: AppHandle<R>,
     args: SaveProviderKeyArgs,
@@ -217,11 +223,23 @@ async fn save_provider_key<R: Runtime>(
                 )
             })?;
     }
+    let default_error = match args.model {
+        Some(model) if check.valid && args.make_default => client
+            .request::<Value>(
+                "model.save_default",
+                json!({ "slug": provider, "model": model }),
+            )
+            .await
+            .err()
+            .map(reason),
+        _ => None,
+    };
     if let Some((ready, reason, configured)) = query_setup_status(&client).await {
         state.apply_gateway_setup(ready, &reason, configured);
     }
     Ok(ProviderKeyOutcome {
         valid: check.valid,
+        default_error,
         onboarding: state.onboarding_status(),
     })
 }
