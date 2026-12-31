@@ -657,6 +657,8 @@ jobs:
           dotnet tool install --tool-path $wixDir --configfile $nugetCfg wix --version 6.0.2
           if ($LASTEXITCODE -ne 0) { throw "dotnet tool install wix failed ($LASTEXITCODE)" }
           $wixExe = Join-Path $wixDir 'wix.exe'
+          & $wixExe extension add WixToolset.UI.wixext/6.0.2
+          if ($LASTEXITCODE -ne 0) { throw "WiX UI extension install failed ($LASTEXITCODE)" }
           New-Item -ItemType Directory -Force -Path dist, stage-win | Out-Null
           # The runner's installed VC++ runtime can hide a missing dependency in the MSI.
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
@@ -675,11 +677,16 @@ jobs:
             Copy-Item -LiteralPath $exe -Destination stage-win
           }
           Copy-Item LICENSE, NOTICE, UPSTREAM_ATTRIBUTION.md stage-win\
+          # Display the same licence that is installed next to the binaries.
+          $lines = (Get-Content -LiteralPath 'stage-win\LICENSE') -replace '([\\{}])', '\$1'
+          $rtf = '{\rtf1\ansi ' + ($lines -join '\par ') + '}'
+          Set-Content -LiteralPath 'stage-win\License.rtf' -Value $rtf -Encoding ascii -NoNewline
           if (-not (Test-Path -LiteralPath 'desktop\icons\icon.ico') -or (Get-Item -LiteralPath 'desktop\icons\icon.ico').Length -le 0) {
             throw "Missing or empty Windows icon: desktop\icons\icon.ico"
           }
           Copy-Item -LiteralPath 'desktop\icons\icon.ico' -Destination 'stage-win\icon.ico'
           & $wixExe build packaging\desktop\windows\reformed-desktop.wxs `
+            -ext WixToolset.UI.wixext `
             -arch x64 `
             -d "Version=$ver" `
             -d "StageDir=stage-win" `
@@ -759,6 +766,19 @@ jobs:
           $key = 'Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
           $places = @{ WEBVIEW2MACHINE = "HKLM:\SOFTWARE\WOW6432Node\$key"; WEBVIEW2USER = "HKCU:\Software\$key" }
           $secure = (Get-MsiProperty 'SecureCustomProperties') -split ';'
+          if ((Get-MsiProperty 'WIXUI_INSTALLDIR') -ne 'INSTALLFOLDER' -or 'INSTALLFOLDER' -notin $secure) {
+            throw 'The setup wizard must pass the selected installation folder to Windows Installer.'
+          }
+          $database = Invoke-Com $session 'Database' 'GetProperty'
+          foreach ($query in @(
+            "SELECT * FROM ControlEvent WHERE Dialog_ = 'InstallDirDlg' AND Event = 'SetTargetPath'"
+            "SELECT * FROM EventMapping WHERE Dialog_ = 'ProgressDlg' AND Event = 'SetProgress'"
+            "SELECT * FROM ActionText WHERE Action = 'InstallFiles'"
+          )) {
+            $view = Invoke-Com $database 'OpenView' 'InvokeMethod' @($query)
+            [void](Invoke-Com $view 'Execute' 'InvokeMethod')
+            if (!(Invoke-Com $view 'Fetch' 'InvokeMethod')) { throw "Missing setup step: $query" }
+          }
           [void](Invoke-Com $session 'DoAction' 'InvokeMethod' @('AppSearch'))
           foreach ($name in $places.Keys) {
             if ($name -notin $secure) { throw "$name does not reach the part of the install that runs as administrator" }

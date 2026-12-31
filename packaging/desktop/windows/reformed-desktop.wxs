@@ -1,4 +1,6 @@
-<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <?define DesktopGuid="e4c83091-1f5a-4b18-9d2c-7a3f5c019e41" ?>
   <Package Name="Reformed Agent Desktop"
            Manufacturer="yungSNAT"
            Version="$(var.Version)"
@@ -6,6 +8,14 @@
            Scope="perMachine">
     <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
     <MediaTemplate EmbedCab="yes" />
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+    <UIRef Id="WixUI_ErrorProgressText" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.StageDir)\License.rtf" />
+
+    <!-- On upgrade, start in the folder that holds the installed desktop. -->
+    <Property Id="INSTALLFOLDER" Secure="yes">
+      <ComponentSearch Id="PreviousDesktop" Guid="$(var.DesktopGuid)" Type="file" />
+    </Property>
 
     <!-- The 2 registry values that show WebView2 on 64-bit Windows, for the computer and for the user:
          https://learn.microsoft.com/microsoft-edge/webview2/concepts/distribution#detect-if-a-webview2-runtime-is-already-installed
@@ -29,7 +39,7 @@
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="Reformed Agent Desktop">
-        <Component Id="DesktopBinary" Guid="e4c83091-1f5a-4b18-9d2c-7a3f5c019e41">
+        <Component Id="DesktopBinary" Guid="$(var.DesktopGuid)">
           <File Id="ReformedDesktopExe" Source="$(var.StageDir)\reformed-desktop.exe" KeyPath="yes">
             <Shortcut Id="ApplicationStartMenuShortcut" Directory="ApplicationProgramsFolder"
                       Name="Reformed Agent Desktop" Advertise="yes" Icon="AppIcon.exe"
