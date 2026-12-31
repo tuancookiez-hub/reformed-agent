@@ -9,7 +9,20 @@ import { openChat, said, unsent } from "./waiting.mjs";
 
 async function open(t, commands) {
   const desktop = await openChat(t, commands);
-  const { get, window } = desktop;
+  const { document, get, window } = desktop;
+  // jsdom draws nothing. The stand-in records what the page asks of it.
+  const drawn = [];
+  window.createImageBitmap = async ({ name }) => {
+    if (name === "odd.png") throw new Error("cannot be decoded");
+    const [width, height] = name === "small.png" ? [40, 20] : [4000, 2000];
+    return { width, height, close: () => drawn.push(`${name} closed`) };
+  };
+  window.HTMLCanvasElement.prototype.getContext = () => ({
+    drawImage: (_, ...place) => drawn.push(place),
+  });
+  window.HTMLCanvasElement.prototype.toDataURL = function () {
+    return `data:image/png;${this.width}x${this.height}`;
+  };
   const file = (name, { type = "image/png", size } = {}) => {
     const made = new window.File([name], name, { type });
     if (size) Object.defineProperty(made, "size", { value: size });
@@ -27,16 +40,16 @@ async function open(t, commands) {
     input.dispatchEvent(new window.Event("change"));
     await read();
   };
-  const paste = async (files, text = "") => {
-    const event = new window.Event("paste", { cancelable: true });
-    event.clipboardData = { files, getData: () => text };
-    get("chat-input").dispatchEvent(event);
+  const paste = async (files, target = get("chat-input")) => {
+    const event = new window.Event("paste", { bubbles: true, cancelable: true });
+    event.clipboardData = { files };
+    target.dispatchEvent(event);
     await read();
-    return event.defaultPrevented;
+    assert.equal(event.defaultPrevented, false, "any text is pasted too");
   };
   const names = () => [...get("chat-images").querySelectorAll("span")].map((el) => el.textContent);
   const problem = () => (get("chat-error").hidden ? "" : get("chat-error").textContent);
-  return { ...desktop, choose, file, names, paste, problem };
+  return { ...desktop, choose, document, drawn, file, names, paste, problem };
 }
 
 const base64 = (text) => Buffer.from(text).toString("base64");
@@ -51,11 +64,10 @@ test("chosen and pasted images go with the next message only", async (t) => {
 
   await choose(file("a.png"), file("b.png"));
   assert.equal(said({ get }), "Attached a.png, b.png.");
-  assert.equal(await paste([file("c.png")]), true);
+  await paste([file("c.png")]);
   assert.deepEqual(names(), ["a.png", "b.png", "c.png"]);
   assert.equal(get("chat-images").hidden, false);
   assert.equal(get("chat-images-hint").hidden, false);
-  assert.equal(get("chat-images").querySelector("img").src, `data:image/png;base64,${base64("a.png")}`);
 
   get("chat-images").querySelectorAll("button")[1].click();
   assert.deepEqual(names(), ["a.png", "c.png"]);
@@ -71,12 +83,38 @@ test("chosen and pasted images go with the next message only", async (t) => {
   assert.equal("images" in calls("send_message")[1], false);
 });
 
-test("pasted text wins over a picture of it, and an empty choice changes nothing", async (t) => {
-  const { choose, file, names, paste } = await open(t);
-  assert.equal(await paste([file("table.png")], "a table"), false);
-  assert.equal(await paste([], "words"), false);
+test("an image pasted outside the message box goes to it, except from another field", async (t) => {
+  const { choose, document, file, get, names, paste } = await open(t);
+  get("chat-attach-btn").focus();
+  await paste([file("a.png")], document.body);
+  assert.deepEqual(names(), ["a.png"]);
+  assert.equal(document.activeElement, get("chat-input"));
+  await paste([file("b.png")], get("sessions-search"));
+  await paste([]);
   await choose();
-  assert.deepEqual(names(), []);
+  document.querySelector('[data-view="gateway"]').click();
+  await paste([file("c.png")], document.body);
+  assert.deepEqual(names(), ["a.png"]);
+});
+
+test("a preview is a small copy, and an image without one still goes", async (t) => {
+  const { calls, choose, drawn, file, get, names, send } = await open(t);
+  await choose(file("big.png"), file("small.png"), file("odd.png"));
+  const previews = [...get("chat-images").querySelectorAll("img")].map(({ src }) => src);
+  assert.deepEqual(previews, ["data:image/png;132x132", "data:image/png;40x20"]);
+  // The middle of the picture, scaled to fill the square. A small one keeps its size.
+  assert.deepEqual(drawn, [
+    [-66, 0, 264, 132],
+    "big.png closed",
+    [0, 0, 40, 20],
+    "small.png closed",
+  ]);
+  assert.deepEqual(names(), ["big.png", "small.png", "odd.png"]);
+  await send("look");
+  assert.deepEqual(
+    calls("send_message")[0].images,
+    ["big.png", "small.png", "odd.png"].map(base64)
+  );
 });
 
 test("images dropped on the chat are attached, and no dropped file opens in the window", async (t) => {
@@ -170,7 +208,7 @@ test("Send waits for images that are being read, and one that cannot be is repor
   assert.equal(calls("send_message").length, 0);
   readers[0].dispatchEvent(new window.Event("error"));
   await settle();
-  assert.equal(problem(), "An image could not be read. Attach it again.");
+  assert.equal(problem(), "\u2018a.png\u2019 could not be read. Attach it again.");
   assert.deepEqual(names(), []);
   assert.equal(readers.length, 2);
   assert.equal(get("chat-send-btn").disabled, true);

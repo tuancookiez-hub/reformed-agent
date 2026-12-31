@@ -42,6 +42,8 @@ const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp", "imag
 const MAX_IMAGES = 16;
 const MAX_IMAGE_BYTES = 25 * 1024 * 1024;
 const MAX_IMAGES_BYTES = 64 * 1024 * 1024;
+// In pixels: sharp at the size of a preview on a dense screen.
+const PREVIEW_SIDE = 132;
 // Offered until a chat exists and the gateway can say which levels its model supports.
 const NEW_CHAT_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 const ROLE_LABELS = { user: "You", assistant: "Assistant", system: "Notice", error: "Error" };
@@ -68,7 +70,7 @@ const ROLE_LABELS = { user: "You", assistant: "Assistant", system: "Notice", err
 
 /**
  * One that was sent keeps only its name.
- * @typedef {{ name: string; size?: number; url?: string }} AttachedImage
+ * @typedef {{ name: string; size?: number; url?: string; preview?: string }} AttachedImage
  */
 
 /**
@@ -2394,10 +2396,16 @@ async function addImages(files) {
   }
   appState.readingImages = true;
   syncChatSettings();
-  const read = await Promise.allSettled(taken.map(readImage));
+  const images = [];
+  // One at a time, so that no 2 pictures are held decoded at once.
+  for (const file of taken) {
+    try {
+      images.push(await readImage(file));
+    } catch {
+      refused = `\u2018${file.name}\u2019 could not be read. Attach it again.`;
+    }
+  }
   appState.readingImages = false;
-  const images = read.filter(({ value }) => value).map(({ value }) => value);
-  if (images.length < taken.length) refused = "An image could not be read. Attach it again.";
   appState.images.push(...images);
   renderImages();
   syncChatSettings();
@@ -2411,13 +2419,33 @@ function attachImages(files) {
   if (files.length > 0) lastImages = lastImages.then(() => addImages(files));
 }
 
-function readImage(file) {
-  return new Promise((resolve, reject) => {
+async function readImage(file) {
+  const url = await new Promise((resolve, reject) => {
     const reader = new FileReader();
-    reader.addEventListener("load", () => resolve({ name: file.name, size: file.size, url: reader.result }));
+    reader.addEventListener("load", () => resolve(reader.result));
     reader.addEventListener("error", reject);
     reader.readAsDataURL(file);
   });
+  return { name: file.name, size: file.size, url, preview: await previewOf(file) };
+}
+
+// A small copy, because the window would keep a large picture decoded for as long as it shows it.
+// The gateway decides whether the picture is sound, so one that cannot be drawn has no preview.
+async function previewOf(file) {
+  try {
+    const bitmap = await createImageBitmap(file);
+    const scale = Math.min(1, PREVIEW_SIDE / Math.min(bitmap.width, bitmap.height));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.min(PREVIEW_SIDE, bitmap.width);
+    canvas.height = Math.min(PREVIEW_SIDE, bitmap.height);
+    const [width, height] = [bitmap.width * scale, bitmap.height * scale];
+    const [left, top] = [(canvas.width - width) / 2, (canvas.height - height) / 2];
+    canvas.getContext("2d").drawImage(bitmap, left, top, width, height);
+    bitmap.close();
+    return canvas.toDataURL();
+  } catch {
+    return "";
+  }
 }
 
 function renderImages() {
@@ -2425,9 +2453,12 @@ function renderImages() {
   const listEl = document.getElementById("chat-images");
   const rows = images.map((image) => {
     const row = document.createElement("li");
-    const preview = document.createElement("img");
-    preview.src = image.url;
-    preview.alt = "";
+    if (image.preview) {
+      const preview = document.createElement("img");
+      preview.src = image.preview;
+      preview.alt = "";
+      row.append(preview);
+    }
     const name = document.createElement("span");
     name.textContent = image.name;
     const remove = document.createElement("button");
@@ -2441,7 +2472,7 @@ function renderImages() {
       document.getElementById("chat-attach-btn").focus();
       announce(`Removed ${image.name}.`);
     });
-    row.append(preview, name, remove);
+    row.append(name, remove);
     return row;
   });
   listEl.replaceChildren(...rows);
@@ -2456,9 +2487,9 @@ function attachedLine(images) {
   return line;
 }
 
-// Lets a person drop images anywhere in the window whilst the chat is on screen. Without a
-// handler, the window would leave the app and open the file.
-function wireImageDrop() {
+// Lets a person drop or paste images anywhere in the window whilst the chat is on screen. Without
+// a handler, the window would leave the app and open a dropped file.
+function wireImages() {
   const form = document.getElementById("chat-form");
   const holdsFiles = ({ dataTransfer }) => dataTransfer.types.includes("Files");
   const takesImages = () => appState.view === "workspace" && !document.querySelector("dialog[open]");
@@ -2478,6 +2509,15 @@ function wireImageDrop() {
     event.preventDefault();
     form.classList.remove("drop-target");
     if (takesImages()) attachImages([...event.dataTransfer.files]);
+  });
+  window.addEventListener("paste", (event) => {
+    const input = document.getElementById("chat-input");
+    const field = event.target.closest("input, textarea");
+    const files = [...event.clipboardData.files];
+    if (files.length === 0 || !takesImages() || (field && field !== input)) return;
+    // The browser still pastes any text that came with them.
+    input.focus();
+    attachImages(files);
   });
 }
 
@@ -3524,7 +3564,7 @@ function wireEvents() {
       void handleSendMessage(event);
     });
   }
-  wireImageDrop();
+  wireImages();
   const imageFiles = document.getElementById("chat-image-files");
   document.getElementById("chat-attach-btn").addEventListener("click", () => imageFiles.click());
   imageFiles.addEventListener("change", () => {
@@ -3535,13 +3575,6 @@ function wireEvents() {
   });
   const chatInput = document.getElementById("chat-input");
   if (chatInput) {
-    chatInput.addEventListener("paste", (event) => {
-      const files = [...event.clipboardData.files];
-      // Office programs put a picture of copied text beside the text, which is what the person wants.
-      if (files.length === 0 || event.clipboardData.getData("text/plain")) return;
-      event.preventDefault();
-      attachImages(files);
-    });
     chatInput.addEventListener("input", () => {
       // Text that came back is for the last chat, also once it is corrected. What follows it is new.
       if (!chatInput.value) appState.restoredText = "";
