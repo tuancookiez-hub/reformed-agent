@@ -198,7 +198,7 @@ async fn save_provider_key<R: Runtime>(
     args: SaveProviderKeyArgs,
 ) -> Result<ProviderKeyOutcome, String> {
     let state = app.state::<AppState>();
-    let client = state.active_client().await?;
+    let (generation, client) = state.active_connection().await?;
     let provider = args.provider;
     // The check ignores spaces around a key, so save the same text that it checked.
     let api_key = args.api_key.trim();
@@ -223,25 +223,39 @@ async fn save_provider_key<R: Runtime>(
                 )
             })?;
     }
-    let default_error = match args.model {
-        Some(model) if check.valid && args.make_default => client
-            .request::<Value>(
-                "model.save_default",
-                json!({ "slug": provider, "model": model }),
-            )
-            .await
-            .err()
-            .map(reason),
-        _ => None,
-    };
-    if let Some((ready, reason, configured)) = query_setup_status(&client).await {
-        state.apply_gateway_setup(ready, &reason, configured);
-    }
-    Ok(ProviderKeyOutcome {
-        valid: check.valid,
-        default_error,
-        onboarding: state.onboarding_status(),
+    let default = args.model.filter(|_| check.valid && args.make_default);
+    let default_error = save_default_model(&client, &provider, default).await;
+    let setup = query_setup_status(&client).await;
+    let mut outcome = None;
+    state
+        .with_current_connection(generation, || {
+            let onboarding = match setup {
+                Some((ready, reason, configured)) => {
+                    state.apply_gateway_setup(ready, &reason, configured)
+                }
+                None => state.onboarding_status(),
+            };
+            outcome = Some(ProviderKeyOutcome {
+                valid: check.valid,
+                default_error,
+                onboarding,
+            });
+        })
+        .await;
+    outcome.ok_or_else(|| {
+        "The gateway changed. Check the provider again on this connection.".to_owned()
     })
+}
+
+/// Saves `model`, if there is one, as the profile's default. Returns why it was not saved.
+async fn save_default_model(
+    client: &RpcClient,
+    provider: &str,
+    model: Option<String>,
+) -> Option<String> {
+    let params = json!({ "slug": provider, "model": model? });
+    let saved = client.request::<Value>("model.save_default", params).await;
+    saved.err().map(reason)
 }
 
 async fn session_defaults(client: &RpcClient, sid: &str) -> Result<SessionDefaults, String> {
